@@ -4,7 +4,7 @@
 import subprocess
 import sys
 from pathlib import Path
-from typing import Union
+from typing import Any, Union
 
 import datasets
 import lance
@@ -22,17 +22,43 @@ def test_libcommon_imports_without_libviewer() -> None:
     subprocess.run([sys.executable, "-c", "import sys; sys.modules['libviewer'] = None; import libcommon"], check=True)
 
 
-@pytest.mark.parametrize("as_dataset_dir", [True, False])
-def test_lance_data_is_refused(tmp_path: Path, as_dataset_dir: bool) -> None:
+def test_lance_dataset_is_supported(tmp_path: Path) -> None:
     table = pa.table({"category": pa.array([b"alpha", b"beta", b"gamma"], type=pa.binary())})
-    if as_dataset_dir:
-        lance.write_dataset(table, str(tmp_path / "data.lance"))
-    else:
-        with lance.file.LanceFileWriter(str(tmp_path / "data.lance")) as writer:
-            writer.write_batch(table)
+    lance.write_dataset(table, str(tmp_path / "data.lance"))
 
-    with pytest.raises(NotImplementedError, match="Lance format is not supported"):
+    assert list(datasets.load_dataset(str(tmp_path), split="train")) == table.to_pylist()
+
+
+def test_standalone_lance_file_is_refused(tmp_path: Path) -> None:
+    table = pa.table({"category": pa.array([b"alpha", b"beta", b"gamma"], type=pa.binary())})
+    with lance.file.LanceFileWriter(str(tmp_path / "data.lance")) as writer:
+        writer.write_batch(table)
+
+    with pytest.raises(NotImplementedError, match="Standalone .lance files are not supported"):
         datasets.load_dataset(str(tmp_path), split="train")
+
+    # the builder only sees the refusal while it discovers the splits
+    assert lance.file.LanceFileReader.__name__ == "LanceFileReader"
+
+
+def test_lance_dataset_is_opened_with_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # the offsets of the variable-width values are only checked with "validate_on_decode", and the builder
+    # calls lance.dataset() without any read_params: a crafted file would otherwise make the decoder return
+    # the memory located next to the buffer it reads
+    kwargs: dict[str, Any] = {}
+    real_dataset = lance.dataset
+
+    def spy(*args: Any, **call_kwargs: Any) -> Any:
+        kwargs.update(call_kwargs)
+        return real_dataset(*args, **call_kwargs)
+
+    monkeypatch.setattr(lance, "dataset", spy)
+    table = pa.table({"category": pa.array([b"alpha", b"beta", b"gamma"], type=pa.binary())})
+    lance.write_dataset(table, str(tmp_path / "data.lance"))
+
+    assert list(datasets.load_dataset(str(tmp_path), split="train")) == table.to_pylist()
+
+    assert kwargs["read_params"] == {"validate_on_decode": True}
 
 
 def write_parquet(table: pa.Table, path: Path, compression: Union[str, dict[str, str]], refused: bool) -> None:
