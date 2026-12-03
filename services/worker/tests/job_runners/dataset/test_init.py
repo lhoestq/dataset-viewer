@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from huggingface_hub.hf_file_system import HfFileSystemResolvedRepositoryPath
 from libcommon.dtos import FullSplitItem, JobInfo, Priority, SplitHubFile
 from libcommon.parquet_utils import ParquetFileMetadataItem
 
@@ -283,7 +284,9 @@ class TestComputeInitResponsesShortcuts:
             }
             mock_fs._strip_protocol.return_value = "hf://datasets/test-dataset/data.parquet"
             mock_fs.url.return_value = "https://huggingface.co/test-dataset/resolve/main/data.parquet"
-            mock_fs.resolve_path.return_value = MagicMock(revision="main", path_in_repo="data.parquet")
+            mock_fs.resolve_path.return_value = HfFileSystemResolvedRepositoryPath(
+                repo_type="dataset", repo_id="test-dataset", revision="main", path_in_repo="data.parquet"
+            )
             mock_fs_class.return_value = mock_fs
 
             with (
