@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from typing import Any, Optional
 from unittest.mock import MagicMock, patch
 
+import datasets.data_files
 import pytest
 from datasets.packaged_modules.csv.csv import Csv
 from datasets.packaged_modules.json.json import Json
@@ -17,12 +18,16 @@ from libcommon.exceptions import TooBigContentError
 from worker.utils import (
     DATASET_TYPE,
     FileExtension,
+    checked_data_files_expansion,
     create_branch,
     get_file_extension,
     get_initial_commit,
+    raise_if_data_files_are_out_of_dataset_repo,
     raise_if_too_big_json_files,
     safe_load_dataset_builder,
 )
+
+DATASET = "namespace/dataset"
 
 
 @pytest.mark.parametrize(
@@ -370,3 +375,152 @@ def test_safe_load_dataset_builder_does_not_check_the_json_files() -> None:
     ):
         assert isinstance(safe_load_dataset_builder(path="namespace/dataset", name="default"), JsonBuilder)
     assert paths_info.call_count == 0
+
+
+BASE_PATH = "hf://datasets/namespace/dataset"
+COMMIT_SHA = "0123456789abcdef"
+
+
+@pytest.mark.parametrize(
+    "data_files",
+    [
+        # the local filesystem of the worker
+        {"train": ["/etc/shadow.parquet"]},
+        {"train": ["file:///etc/shadow.parquet"]},
+        {"train": ["/tmp/other-dataset/*.parquet"]},
+        # any host, and the metadata service of the machine the worker runs on
+        {"train": ["http://169.254.169.254/latest/meta-data/iam/security-credentials/x.parquet"]},
+        {"train": ["https://attacker.example.com/x.parquet"]},
+        # any other object store
+        {"train": ["s3://bucket/x.parquet"]},
+        {"train": ["gs://bucket/x.parquet"]},
+        # any other repo of the Hub
+        {"train": ["hf://datasets/victim/private/x.parquet"]},
+        {"train": ["hf://datasets/namespace/other-dataset/x.parquet"]},
+        {"train": ["hf://buckets/bucket/x.vortex"]},
+        {"train": ["hf://spaces/namespace/app/x.parquet"]},
+        # a pattern that leaves the repository, once normalized
+        {"train": ["../../victim/private/x.parquet"]},
+        {"train": [f"hf://datasets/namespace/dataset@{COMMIT_SHA}/../../victim/private/x.parquet"]},
+        # one split is enough to refuse the config
+        {"train": ["data/train.parquet"], "test": ["hf://datasets/victim/private/x.parquet"]},
+    ],
+)
+def test_raise_if_data_files_are_out_of_dataset_repo_refuses_them(data_files: dict[str, list[str]]) -> None:
+    with pytest.raises(ValueError, match="don't belong to namespace/dataset"):
+        raise_if_data_files_are_out_of_dataset_repo(data_files, base_path=BASE_PATH, dataset=DATASET)
+
+
+@pytest.mark.parametrize(
+    "data_files",
+    [
+        {"train": ["data/train-*.parquet"]},
+        {"train": ["**/*.jsonl"]},
+        {"train": ["data/train.json"], "test": ["data/test.json"]},
+        {"train": [f"hf://datasets/namespace/dataset@{COMMIT_SHA}/data/train.json"]},
+        {"train": ["hf://datasets/namespace/dataset/data/train.json"]},
+        # a "~" directory is a directory of the repository, not the home directory of the worker
+        {"train": ["~/data/train.json"]},
+    ],
+)
+def test_raise_if_data_files_are_out_of_dataset_repo_allows_them(data_files: dict[str, list[str]]) -> None:
+    raise_if_data_files_are_out_of_dataset_repo(data_files, base_path=BASE_PATH, dataset=DATASET)
+
+
+def test_raise_if_data_files_are_out_of_dataset_repo_checks_the_revision() -> None:
+    other_revision = {"train": ["hf://datasets/namespace/dataset@other-revision/data/train.json"]}
+    # any revision of the dataset is fine, until one is expected
+    raise_if_data_files_are_out_of_dataset_repo(other_revision, base_path=BASE_PATH, dataset=DATASET)
+    with pytest.raises(ValueError, match="don't belong to namespace/dataset@0123456789abcdef"):
+        raise_if_data_files_are_out_of_dataset_repo(
+            other_revision, base_path=BASE_PATH, dataset=DATASET, expected_revision=COMMIT_SHA
+        )
+    # so is the file of the default branch, and it is refused too when a revision is expected
+    relative = {"train": ["data/train.json"]}
+    raise_if_data_files_are_out_of_dataset_repo(relative, base_path=BASE_PATH, dataset=DATASET)
+    with pytest.raises(ValueError, match="don't belong to namespace/dataset@0123456789abcdef"):
+        raise_if_data_files_are_out_of_dataset_repo(
+            relative, base_path=BASE_PATH, dataset=DATASET, expected_revision=COMMIT_SHA
+        )
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "/tmp/other-dataset/*.parquet",
+        "file:///etc/shadow.parquet",
+        "http://169.254.169.254/latest/meta-data/iam/security-credentials/x.parquet",
+        "https://attacker.example.com/x.parquet",
+        "s3://bucket/x.parquet",
+        "hf://datasets/victim/private/x.parquet",
+        "../../victim/private/x.parquet",
+    ],
+)
+def test_checked_data_files_expansion_refuses_the_patterns_that_leave_the_dataset(
+    pattern: str,
+) -> None:
+    # `datasets` expands a pattern that is not relative with fsspec, as it is: the local filesystem is globbed,
+    # and a request is made to the host of the URL. The pattern is refused before any of that happens.
+    globbed: list[str] = []
+
+    def glob_no_file(glob_pattern: str, base_path: str = "", **kwargs: Any) -> list[str]:
+        globbed.append(glob_pattern)
+        return []
+
+    with (
+        patch("datasets.data_files.resolve_pattern", side_effect=glob_no_file),
+        checked_data_files_expansion(dataset=DATASET),
+    ):
+        with pytest.raises(ValueError, match="don't belong to namespace/dataset"):
+            datasets.data_files.resolve_pattern(pattern, base_path=BASE_PATH)
+    assert globbed == []
+
+
+def test_checked_data_files_expansion_lets_the_patterns_of_the_dataset_through() -> None:
+    resolved = ["hf://datasets/namespace/dataset/data/train.parquet"]
+    with (
+        patch("datasets.data_files.resolve_pattern", return_value=resolved) as resolve_pattern,
+        checked_data_files_expansion(dataset=DATASET),
+    ):
+        assert datasets.data_files.resolve_pattern("data/*.parquet", base_path=BASE_PATH) == resolved
+    assert resolve_pattern.call_args.args == ("data/*.parquet",)
+    assert resolve_pattern.call_args.kwargs["base_path"] == BASE_PATH
+
+
+def test_checked_data_files_expansion_is_only_active_inside_the_block() -> None:
+    real_resolve_pattern = datasets.data_files.resolve_pattern
+    with checked_data_files_expansion(dataset=DATASET):
+        assert datasets.data_files.resolve_pattern is not real_resolve_pattern
+    assert datasets.data_files.resolve_pattern is real_resolve_pattern
+
+
+def test_safe_load_dataset_builder_refuses_the_data_files_of_another_dataset() -> None:
+    class JsonBuilder(Json):  # type: ignore[misc]
+        builder_configs = {"default": SimpleNamespace(data_files={"train": ["hf://datasets/victim/x.json"]})}
+
+        def __init__(self, **kwargs: object) -> None:
+            pass
+
+    with (
+        patch("datasets.load.dataset_module_factory", return_value=_get_dataset_module()),
+        patch("datasets.load.get_dataset_builder_class", return_value=JsonBuilder),
+    ):
+        with pytest.raises(ValueError, match="don't belong to namespace/dataset"):
+            safe_load_dataset_builder(path="namespace/dataset", name="default")
+
+
+def test_safe_load_dataset_builder_refuses_the_data_files_of_another_revision() -> None:
+    class JsonBuilder(Json):  # type: ignore[misc]
+        builder_configs = {
+            "default": SimpleNamespace(data_files={"train": ["hf://datasets/namespace/dataset@other/x.json"]})
+        }
+
+        def __init__(self, **kwargs: object) -> None:
+            pass
+
+    with (
+        patch("datasets.load.dataset_module_factory", return_value=_get_dataset_module()),
+        patch("datasets.load.get_dataset_builder_class", return_value=JsonBuilder),
+    ):
+        with pytest.raises(ValueError, match="don't belong to namespace/dataset@revision"):
+            safe_load_dataset_builder(path="namespace/dataset", name="default")

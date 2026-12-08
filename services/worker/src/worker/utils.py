@@ -5,7 +5,8 @@ import itertools
 import logging
 import os
 import posixpath
-from collections.abc import Iterable, Iterator
+import re
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
@@ -16,6 +17,7 @@ from typing import Any, Literal, Optional, TypeVar, Union, overload
 from unittest.mock import patch
 from urllib.parse import quote
 
+import datasets.data_files
 import PIL
 import requests
 from datasets import (
@@ -30,7 +32,11 @@ from datasets import (
 )
 from datasets.features.features import decode_nested_example
 from datasets.packaged_modules.json.json import Json as JsonBuilder
-from datasets.utils.file_utils import SINGLE_FILE_COMPRESSION_EXTENSION_TO_PROTOCOL, is_relative_path
+from datasets.utils.file_utils import (
+    SINGLE_FILE_COMPRESSION_EXTENSION_TO_PROTOCOL,
+    is_relative_path,
+    xjoin,
+)
 from huggingface_hub import HfFileSystem, HfFileSystemFile, parse_hf_uri
 from huggingface_hub.constants import DEFAULT_REVISION
 from huggingface_hub.errors import HfHubHTTPError, RepositoryNotFoundError
@@ -445,13 +451,16 @@ def safe_load_dataset_builder(
         download_config.token = token
     repo_dir = f"hf://datasets/{path}"
 
-    dataset_module = dataset_module_factory(
-        repo_dir,
-        revision=revision,
-        download_config=download_config,
-    )
+    # The patterns of the dataset card are expanded by `datasets`, with fsspec, while it loads the module: they
+    # cannot be checked after that, so `datasets` is refused the ones that expand outside of the repository. The
+    # revision is not known yet (the factory resolves it), hence no expectation on it here.
+    with checked_data_files_expansion(dataset=path):
+        dataset_module = dataset_module_factory(
+            repo_dir,
+            revision=revision,
+            download_config=download_config,
+        )
     # Get dataset builder class
-    repo_dir_with_commit_hash = repo_dir + f"@{dataset_module.hash}"
     builder_kwargs = dataset_module.builder_kwargs
     config_name = builder_kwargs.pop(
         "config_name", name or dataset_module.builder_configs_parameters.default_config_name
@@ -464,15 +473,12 @@ def safe_load_dataset_builder(
     # Safety checks
     config_data_files = builder_cls.builder_configs[name].data_files
     if config_data_files is not None:
-        for split in config_data_files:
-            for data_file in config_data_files[split]:
-                resolved_data_file = resolve_hf_path(
-                    posixpath.join(builder_kwargs["base_path"], data_file)
-                    if is_relative_path(data_file)
-                    else data_file
-                )
-                if not resolved_data_file.startswith(repo_dir_with_commit_hash + "/"):
-                    raise ValueError(f"Data files don't belong to {repo_dir}")
+        raise_if_data_files_are_out_of_dataset_repo(
+            config_data_files,
+            base_path=builder_kwargs["base_path"],
+            dataset=path,
+            expected_revision=dataset_module.hash,
+        )
 
     # Instantiate the dataset builder
     builder_instance: DatasetBuilder = builder_cls(
@@ -583,3 +589,121 @@ def resolve_hf_path(path: str) -> str:
     if not path.startswith("hf://"):
         raise ValueError(f"not an hf path: {path}")
     return "hf://" + posixpath.relpath(path, start="hf://")
+
+
+# The shape of an hf path that points at a file of a dataset repository. Anything else - a local path, a URL of
+# another filesystem, "hf://buckets/...", "hf://spaces/..." - is refused, so that a dataset card cannot make a
+# worker read data that does not belong to the dataset it describes.
+_HF_DATASET_PATH_REGEX = re.compile(r"^hf://datasets/(?P<repo_id>[^/]+/[^/@]+)(?:@(?P<revision>[^/]+))?/(?P<path>.*)$")
+
+
+def raise_if_hf_path_is_out_of_dataset_repo(path: str, dataset: str, expected_revision: Optional[str] = None) -> None:
+    """Refuse an hf path that is not a file of the dataset's own repository.
+
+    The path is normalized first (`resolve_hf_path`), so a path holding ".." segments cannot escape the
+    repository either: "hf://datasets/user/repo@main/../../other/repo/file.parquet" is refused as
+    "hf://datasets/other/repo/file.parquet", which is not a file of "user/repo".
+
+    Args:
+        path (`str`): the path of a data file, or a pattern of data files.
+        dataset (`str`): the dataset the file must belong to, as a repo id.
+        expected_revision (`Optional[str]`, *optional*):
+            The revision the file must belong to, if it must be pinned to one. The paths without a revision (the
+            default branch) are refused in that case.
+
+    Raises:
+        [`ValueError`]: If the path is not an hf path, or is not a file of `dataset`'s repository.
+    """
+    try:
+        resolved_path = resolve_hf_path(path)
+    except ValueError as err:
+        raise ValueError(f"Data files don't belong to {dataset}: {path} is not an hf path") from err
+    match = _HF_DATASET_PATH_REGEX.match(resolved_path)
+    if match is None or match["repo_id"] != dataset:
+        raise ValueError(f"Data files don't belong to {dataset}: {resolved_path}")
+    if expected_revision is not None and match["revision"] != expected_revision:
+        raise ValueError(f"Data files don't belong to {dataset}@{expected_revision}: {resolved_path}")
+
+
+def _iter_data_files(data_files: Union[Mapping[str, Iterable[str]], Iterable[str]]) -> Iterator[str]:
+    """Iterate the data files, or the patterns, of a `datasets` `data_files` field: by split, or as a list."""
+    split_data_files_list = data_files.values() if isinstance(data_files, Mapping) else [data_files]
+    for split_data_files in split_data_files_list:
+        yield from split_data_files
+
+
+def raise_if_data_files_are_out_of_dataset_repo(
+    data_files: Union[Mapping[str, Iterable[str]], Iterable[str]],
+    base_path: str,
+    dataset: str,
+    expected_revision: Optional[str] = None,
+) -> None:
+    """Refuse the data files, or the data file patterns, that would be read outside of the dataset's repository.
+
+    A pattern that is not relative - an absolute path, or a URL of any filesystem - is not joined to `base_path`
+    by `datasets`: it is used as it is, and read from the worker's filesystem, or from any host. Hence the check
+    on the patterns, and not only on the files they resolve to (see `checked_data_files_expansion`).
+
+    Args:
+        data_files (`Union[Mapping[str, Iterable[str]], Iterable[str]]`): the data files, or the data file
+            patterns, by split, or as a flat list.
+        base_path (`str`): the path the relative patterns are relative to, ie the dataset repository.
+        dataset (`str`): the dataset the files must belong to, as a repo id.
+        expected_revision (`Optional[str]`, *optional*): the revision the files must belong to, if pinned to one.
+
+    Raises:
+        [`ValueError`]: If one of the data files is not a file of `dataset`'s repository.
+    """
+    for data_file in _iter_data_files(data_files):
+        raise_if_hf_path_is_out_of_dataset_repo(
+            xjoin(base_path, data_file) if is_relative_path(data_file) else data_file,
+            dataset=dataset,
+            expected_revision=expected_revision,
+        )
+
+
+class checked_data_files_expansion:
+    """Refuse the data file patterns that fsspec would expand outside of the dataset's own repository.
+
+    `datasets` expands the "data_files" patterns of a dataset card with fsspec, and fsspec expands an absolute
+    path, or a URL of any filesystem, as it is: it would glob the worker's own filesystem, or send a request to
+    any host, with the token of the worker. It does so while loading the dataset module, that is before any
+    worker code gets hold of the data files to check them - so `resolve_pattern` is refused the patterns that
+    are not relative to the dataset repository, for the time of the expansion.
+
+    Example:
+
+    ```py
+    >>> with checked_data_files_expansion(dataset="user/dataset", expected_revision=commit_hash):
+    ...     dataset_module = dataset_module_factory(f"hf://datasets/{dataset}", token=hf_token)
+    ```
+    """
+
+    def __init__(self, dataset: str, expected_revision: Optional[str] = None) -> None:
+        self.dataset = dataset
+        self.expected_revision = expected_revision
+        self.exit_stack = ExitStack()
+
+    def __enter__(self) -> None:
+        # the real function, before it is replaced: the same one `datasets` calls internally
+        real_resolve_pattern = datasets.data_files.resolve_pattern
+
+        def checked_resolve_pattern(pattern: str, base_path: str = "", **kwargs: Any) -> list[str]:
+            # mirror the way `resolve_pattern` normalizes a pattern, to check the path that is globbed
+            raise_if_hf_path_is_out_of_dataset_repo(
+                xjoin(base_path, pattern) if is_relative_path(pattern) else pattern,
+                dataset=self.dataset,
+                expected_revision=self.expected_revision,
+            )
+            resolved_files: list[str] = real_resolve_pattern(pattern, base_path=base_path, **kwargs)
+            return resolved_files
+
+        self.exit_stack.enter_context(patch("datasets.data_files.resolve_pattern", new=checked_resolve_pattern))
+
+    def __exit__(
+        self,
+        exc_type: Optional[type[BaseException]],
+        exc_value: Optional[BaseException],
+        traceback: Optional[TracebackType],
+    ) -> None:
+        return self.exit_stack.close()

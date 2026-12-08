@@ -2,7 +2,6 @@
 # Copyright 2022 The HuggingFace Authors.
 
 import logging
-import posixpath
 from collections.abc import Iterator
 from typing import Optional
 
@@ -11,7 +10,6 @@ from datasets.exceptions import (
     DataFilesNotFoundError as _DataFilesNotFoundError,
 )
 from datasets.load import dataset_module_factory, get_dataset_builder_class
-from datasets.utils.file_utils import is_relative_path
 from libcommon.dtos import CachedJob
 from libcommon.exceptions import (
     ConfigNamesError,
@@ -34,7 +32,7 @@ from worker.job_runners.dataset.config_names import RETRYABLE_CONFIG_NAMES_ERROR
 from worker.job_runners.dataset.dataset_job_runner import (
     DatasetJobRunnerWithDatasetsCache,
 )
-from worker.utils import resolve_hf_path
+from worker.utils import checked_data_files_expansion, raise_if_data_files_are_out_of_dataset_repo
 
 
 def compute_init_responses(
@@ -67,10 +65,14 @@ def compute_init_responses(
         `DatasetConfigNamesResponse`: An object with the list of config names.
     """
     logging.info(f"compute 'dataset-init' for {dataset=}")
-    repo_dir = f"hf://datasets/{dataset}"
     dataset_init_response: DatasetInitResponse = {"successes": [], "failed": []}
     try:
-        dataset_module = dataset_module_factory(dataset, token=hf_token)
+        # The data file patterns of the dataset card are expanded by `datasets`, with fsspec, while it loads the
+        # module: they cannot be checked once it is loaded, so `datasets` is refused the ones that expand outside
+        # of the dataset's repository. The revision is not known yet (the factory resolves it), hence no
+        # expectation on it here - it is checked below, on the resolved data files.
+        with checked_data_files_expansion(dataset=dataset):
+            dataset_module = dataset_module_factory(dataset, token=hf_token)
     except _EmptyDatasetError as err:
         raise EmptyDatasetError("The dataset is empty.", cause=err) from err
     except _DataFilesNotFoundError as err:
@@ -87,22 +89,23 @@ def compute_init_responses(
         raise ConfigNamesError("Cannot get the config names for the dataset.", cause=err) from err
 
     default_config_name: Optional[str] = None
-    repo_dir_with_commit_hash = repo_dir + f"@{dataset_module.hash}"
     builder_cls = get_dataset_builder_class(dataset_module)
 
-    # Safety checks
-    for builder_config in builder_cls.builder_configs.values():
-        data_files = builder_config.data_files
-        if data_files is not None:
-            for split in data_files:
-                for data_file in data_files[split]:
-                    resolved_data_file = resolve_hf_path(
-                        posixpath.join(dataset_module.builder_kwargs["base_path"], data_file)
-                        if is_relative_path(data_file)
-                        else data_file
-                    )
-                    if not resolved_data_file.startswith(repo_dir_with_commit_hash + "/"):
-                        raise ValueError(f"Data files don't belong to {repo_dir}")
+    # Safety checks: every data file, of every config, must be a file of the dataset's own repository, at the
+    # revision that is being processed. It is checked here, before any builder is instantiated, so that a
+    # config that points elsewhere is never read. Note that only the first config, in the configs of the first
+    # non-default config name, is expanded by `datasets`: see `worker.utils.checked_data_files_expansion`.
+    try:
+        for builder_config in builder_cls.builder_configs.values():
+            if builder_config.data_files is not None:
+                raise_if_data_files_are_out_of_dataset_repo(
+                    builder_config.data_files,
+                    base_path=dataset_module.builder_kwargs["base_path"],
+                    dataset=dataset,
+                    expected_revision=dataset_module.hash,
+                )
+    except ValueError as err:
+        raise ConfigNamesError("Cannot get the config names for the dataset.", cause=err) from err
 
     config_names = list(builder_cls.builder_configs.keys())
     if "config_name" in dataset_module.builder_kwargs and isinstance(

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2022 The HuggingFace Authors.
 
+import json
 import logging
 import re
 from collections.abc import Iterator
@@ -47,6 +48,7 @@ from worker.dtos import (
     ProgrammingLanguage,
 )
 from worker.job_runners.dataset.dataset_job_runner import DatasetJobRunnerWithDatasetsCache
+from worker.utils import checked_data_files_expansion, raise_if_data_files_are_out_of_dataset_repo
 
 try:
     from libviewer._internal import is_optimized_parquet_from_hub
@@ -120,41 +122,49 @@ def get_builder_configs(
         pass
     metadata_configs = MetadataConfigs.from_dataset_card_data(dataset_card_data)
     module_path, _ = _PACKAGED_DATASETS_MODULES[module_name]
-    builder_configs, _ = create_builder_configs_from_metadata_configs(
-        module_path,
-        metadata_configs or MetadataConfigs({"default": {}}),
-        base_path=base_path,
-        download_config=download_config,
-        # No need for default_builder_kwargs since we just need the builder config for the data files
-        # default_builder_kwargs=default_builder_kwargs,
-    )
-    for config in builder_configs:
-        data_files = config.data_files.resolve(base_path=base_path, download_config=download_config)
-        if with_simplified_data_files:
-            config.data_files = DataFilesPatternsDict(
-                {
-                    str(split): (
-                        simplify_data_files_patterns(
-                            data_files_patterns=config.data_files[split],
-                            base_path=base_path,
-                            download_config=download_config,
-                            allowed_extensions=_MODULE_TO_EXTENSIONS[module_name],
+    # The data files are the ones the dataset card declares, and they are expanded with fsspec: a pattern that is
+    # not relative - an absolute path, or a URL of any filesystem - is not joined to base_path, it is globbed as
+    # it is, that is on the worker's filesystem, or on any host, with the token of the worker. They are therefore
+    # refused before they are expanded, and not only after: `checked_data_files_expansion` covers the expansions
+    # `datasets` does by itself, and every pattern is checked before `resolve` and
+    # `simplify_data_files_patterns`, which glob on their own.
+    with checked_data_files_expansion(dataset=dataset):
+        builder_configs, _ = create_builder_configs_from_metadata_configs(
+            module_path,
+            metadata_configs or MetadataConfigs({"default": {}}),
+            base_path=base_path,
+            download_config=download_config,
+            # No need for default_builder_kwargs since we just need the builder config for the data files
+            # default_builder_kwargs=default_builder_kwargs,
+        )
+        for config in builder_configs:
+            raise_if_data_files_are_out_of_dataset_repo(config.data_files, base_path=base_path, dataset=dataset)
+            data_files = config.data_files.resolve(base_path=base_path, download_config=download_config)
+            if with_simplified_data_files:
+                config.data_files = DataFilesPatternsDict(
+                    {
+                        str(split): (
+                            simplify_data_files_patterns(
+                                data_files_patterns=config.data_files[split],
+                                base_path=base_path,
+                                download_config=download_config,
+                                allowed_extensions=_MODULE_TO_EXTENSIONS[module_name],
+                            )
                         )
-                    )
-                    for split in data_files
-                }
-            )
-        else:
-            config.data_files = DataFilesDict.from_patterns(
-                config.data_files,
-                base_path=base_path,
-                download_config=download_config,
-                allowed_extensions=_ALL_ALLOWED_EXTENSIONS,
-            )
-            config.data_files = data_files.filter(
-                extensions=_MODULE_TO_EXTENSIONS[module_name] + _MODULE_TO_METADATA_EXTENSIONS[module_name],
-                file_names=_MODULE_TO_METADATA_FILE_NAMES[module_name],
-            )
+                        for split in data_files
+                    }
+                )
+            else:
+                config.data_files = DataFilesDict.from_patterns(
+                    config.data_files,
+                    base_path=base_path,
+                    download_config=download_config,
+                    allowed_extensions=_ALL_ALLOWED_EXTENSIONS,
+                )
+                config.data_files = data_files.filter(
+                    extensions=_MODULE_TO_EXTENSIONS[module_name] + _MODULE_TO_METADATA_EXTENSIONS[module_name],
+                    file_names=_MODULE_TO_METADATA_FILE_NAMES[module_name],
+                )
     return builder_configs
 
 
@@ -273,6 +283,34 @@ def simplify_data_files_patterns(
 
 LOGIN_COMMENT = "\n# Login using e.g. `hf auth login` to access this dataset"
 
+# The values the code templates insert as code, and not as data: they are all written by this module. Every other
+# value a template receives is data - the repo id of a dataset, the config names and the data file patterns of its
+# card, the names of its files - and the templates insert it inside a string literal. It has to be escaped: a value
+# holding a double quote would close the literal, and the code snippet, that the API shows to users, would then run
+# what the dataset chose. The dicts of splits are not escaped: Python prints a dict of strings as a literal, which
+# is valid Python, quotes included.
+CODE_VALUES = frozenset({"args", "comment", "function"})
+
+
+def _escaped_in_string_literal(value: str) -> str:
+    """Escape a value that a code template inserts inside a string literal.
+
+    `json.dumps` returns a JSON string, and JSON escapes are Python escapes: dropping the surrounding quotes, that
+    the templates write themselves, leaves a value that cannot close the literal it is inserted into.
+    """
+    return json.dumps(value, ensure_ascii=False)[1:-1]
+
+
+def format_code(template: str, **values: Any) -> str:
+    """Fill a loading code template, escaping every value that is data rather than code."""
+    return template.format(
+        **{
+            key: _escaped_in_string_literal(value) if isinstance(value, str) and key not in CODE_VALUES else value
+            for key, value in values.items()
+        }
+    )
+
+
 DATASETS_CODE = """from datasets import load_dataset
 {comment}
 ds = load_dataset("{dataset}")"""
@@ -309,13 +347,14 @@ def get_hf_datasets_compatible_library(
                 "config_name": info["config_name"],
                 "arguments": {"config_name": info["config_name"]} if len(infos) > 1 else {},
                 "code": (
-                    DATASETS_CODE_CONFIGS.format(
+                    format_code(
+                        DATASETS_CODE_CONFIGS,
                         dataset=dataset,
                         config_name=info["config_name"],
                         comment=LOGIN_COMMENT if login_required else "",
                     )
                     if len(infos) > 1
-                    else DATASETS_CODE.format(dataset=dataset, comment=LOGIN_COMMENT if login_required else "")
+                    else format_code(DATASETS_CODE, dataset=dataset, comment=LOGIN_COMMENT if login_required else "")
                 ),
             }
             for info in infos
@@ -341,13 +380,15 @@ def get_mlcroissant_compatible_library(
                     "partial": partial,
                 },
                 "code": (
-                    MLCROISSANT_CODE_RECORD_SETS_WITH_LOGIN.format(
+                    format_code(
+                        MLCROISSANT_CODE_RECORD_SETS_WITH_LOGIN,
                         dataset=dataset,
                         record_set=get_record_set(dataset=dataset, config_name=info["config_name"]),
                         comment=comment,
                     )
                     if login_required
-                    else MLCROISSANT_CODE_RECORD_SETS.format(
+                    else format_code(
+                        MLCROISSANT_CODE_RECORD_SETS,
                         dataset=dataset,
                         record_set=get_record_set(dataset=dataset, config_name=info["config_name"]),
                         comment=comment,
@@ -535,11 +576,12 @@ def get_compatible_libraries_for_json(
                 args = ""
             if len(loading_code["arguments"]["splits"]) == 1:
                 data_file = next(iter(loading_code["arguments"]["splits"].values()))
-                loading_code["code"] = PANDAS_CODE.format(
-                    function=function, dataset=dataset, data_file=data_file, args=args, comment=comment
+                loading_code["code"] = format_code(
+                    PANDAS_CODE, function=function, dataset=dataset, data_file=data_file, args=args, comment=comment
                 )
             else:
-                loading_code["code"] = PANDAS_CODE_SPLITS.format(
+                loading_code["code"] = format_code(
+                    PANDAS_CODE_SPLITS,
                     function=function,
                     dataset=dataset,
                     splits=loading_code["arguments"]["splits"],
@@ -553,11 +595,12 @@ def get_compatible_libraries_for_json(
         for loading_code in loading_codes:
             if len(loading_code["arguments"]["splits"]) == 1:
                 pattern = next(iter(loading_code["arguments"]["splits"].values()))
-                loading_code["code"] = DASK_CODE.format(
-                    function=function, dataset=dataset, pattern=pattern, comment=comment
+                loading_code["code"] = format_code(
+                    DASK_CODE, function=function, dataset=dataset, pattern=pattern, comment=comment
                 )
             else:
-                loading_code["code"] = DASK_CODE_SPLITS.format(
+                loading_code["code"] = format_code(
+                    DASK_CODE_SPLITS,
                     function=function,
                     dataset=dataset,
                     splits=loading_code["arguments"]["splits"],
@@ -583,7 +626,8 @@ def get_compatible_libraries_for_json(
             function = "pl.read_ndjson"
         if len(loading_code["arguments"]["splits"]) == 1:
             pattern = next(iter(loading_code["arguments"]["splits"].values()))
-            loading_code["code"] = DASK_CODE.format(
+            loading_code["code"] = format_code(
+                DASK_CODE,
                 function=function,
                 dataset=dataset,
                 pattern=pattern,
@@ -591,7 +635,8 @@ def get_compatible_libraries_for_json(
                 comment=comment,
             )
         else:
-            loading_code["code"] = DASK_CODE_SPLITS.format(
+            loading_code["code"] = format_code(
+                DASK_CODE_SPLITS,
                 function=function,
                 dataset=dataset,
                 splits=loading_code["arguments"]["splits"],
@@ -640,11 +685,12 @@ def get_compatible_libraries_for_csv(
                 args = ""
             if len(loading_code["arguments"]["splits"]) == 1:
                 data_file = next(iter(loading_code["arguments"]["splits"].values()))
-                loading_code["code"] = PANDAS_CODE.format(
-                    function=function, dataset=dataset, data_file=data_file, args=args, comment=comment
+                loading_code["code"] = format_code(
+                    PANDAS_CODE, function=function, dataset=dataset, data_file=data_file, args=args, comment=comment
                 )
             else:
-                loading_code["code"] = PANDAS_CODE_SPLITS.format(
+                loading_code["code"] = format_code(
+                    PANDAS_CODE_SPLITS,
                     function=function,
                     dataset=dataset,
                     splits=loading_code["arguments"]["splits"],
@@ -658,11 +704,12 @@ def get_compatible_libraries_for_csv(
         for loading_code in loading_codes:
             if len(loading_code["arguments"]["splits"]) == 1:
                 pattern = next(iter(loading_code["arguments"]["splits"].values()))
-                loading_code["code"] = DASK_CODE.format(
-                    function=function, dataset=dataset, pattern=pattern, comment=comment
+                loading_code["code"] = format_code(
+                    DASK_CODE, function=function, dataset=dataset, pattern=pattern, comment=comment
                 )
             else:
-                loading_code["code"] = DASK_CODE_SPLITS.format(
+                loading_code["code"] = format_code(
+                    DASK_CODE_SPLITS,
                     function=function,
                     dataset=dataset,
                     splits=loading_code["arguments"]["splits"],
@@ -685,7 +732,8 @@ def get_compatible_libraries_for_csv(
             args = ""
         if len(loading_code["arguments"]["splits"]) == 1:
             pattern = next(iter(loading_code["arguments"]["splits"].values()))
-            loading_code["code"] = POLARS_CODE.format(
+            loading_code["code"] = format_code(
+                POLARS_CODE,
                 function=function,
                 dataset=dataset,
                 pattern=pattern,
@@ -693,7 +741,8 @@ def get_compatible_libraries_for_csv(
                 comment=comment,
             )
         else:
-            loading_code["code"] = POLARS_CODE_SPLITS.format(
+            loading_code["code"] = format_code(
+                POLARS_CODE_SPLITS,
                 function=function,
                 dataset=dataset,
                 splits=loading_code["arguments"]["splits"],
@@ -736,11 +785,12 @@ def get_compatible_libraries_for_parquet(
         for loading_code in loading_codes:
             if len(loading_code["arguments"]["splits"]) == 1:
                 data_file = next(iter(loading_code["arguments"]["splits"].values()))
-                loading_code["code"] = PANDAS_CODE.format(
-                    function=function, dataset=dataset, data_file=data_file, args="", comment=comment
+                loading_code["code"] = format_code(
+                    PANDAS_CODE, function=function, dataset=dataset, data_file=data_file, args="", comment=comment
                 )
             else:
-                loading_code["code"] = PANDAS_CODE_SPLITS.format(
+                loading_code["code"] = format_code(
+                    PANDAS_CODE_SPLITS,
                     function=function,
                     dataset=dataset,
                     splits=loading_code["arguments"]["splits"],
@@ -754,11 +804,12 @@ def get_compatible_libraries_for_parquet(
         for loading_code in loading_codes:
             if len(loading_code["arguments"]["splits"]) == 1:
                 pattern = next(iter(loading_code["arguments"]["splits"].values()))
-                loading_code["code"] = DASK_CODE.format(
-                    function=function, dataset=dataset, pattern=pattern, comment=comment
+                loading_code["code"] = format_code(
+                    DASK_CODE, function=function, dataset=dataset, pattern=pattern, comment=comment
                 )
             else:
-                loading_code["code"] = DASK_CODE_SPLITS.format(
+                loading_code["code"] = format_code(
+                    DASK_CODE_SPLITS,
                     function=function,
                     dataset=dataset,
                     splits=loading_code["arguments"]["splits"],
@@ -776,7 +827,8 @@ def get_compatible_libraries_for_parquet(
     for loading_code in loading_codes:
         if len(loading_code["arguments"]["splits"]) == 1:
             pattern = next(iter(loading_code["arguments"]["splits"].values()))
-            loading_code["code"] = POLARS_CODE.format(
+            loading_code["code"] = format_code(
+                POLARS_CODE,
                 function=function,
                 dataset=dataset,
                 pattern=pattern,
@@ -784,7 +836,8 @@ def get_compatible_libraries_for_parquet(
                 comment=comment,
             )
         else:
-            loading_code["code"] = POLARS_CODE_SPLITS.format(
+            loading_code["code"] = format_code(
+                POLARS_CODE_SPLITS,
                 function=function,
                 dataset=dataset,
                 splits=loading_code["arguments"]["splits"],
@@ -819,11 +872,12 @@ def get_compatible_libraries_for_webdataset(
     for loading_code in loading_codes:
         if len(loading_code["arguments"]["splits"]) == 1:
             pattern = next(iter(loading_code["arguments"]["splits"].values()))
-            loading_code["code"] = WEBDATASET_CODE.format(
-                function=function, dataset=dataset, pattern=pattern, comment=comment
+            loading_code["code"] = format_code(
+                WEBDATASET_CODE, function=function, dataset=dataset, pattern=pattern, comment=comment
             )
         else:
-            loading_code["code"] = WEBDATASET_CODE_SPLITS.format(
+            loading_code["code"] = format_code(
+                WEBDATASET_CODE_SPLITS,
                 function=function,
                 dataset=dataset,
                 splits=loading_code["arguments"]["splits"],
@@ -856,7 +910,7 @@ def get_compatible_libraries_for_lance(
         else:
             comment = "\n# load any lance file, e.g."
             uri = [data_file for data_file in data_files if data_file.endswith(".lance")][0]
-        loading_code["code"] = LANCE_CODE.format(function=function, uri=uri, comment=comment)
+        loading_code["code"] = format_code(LANCE_CODE, function=function, uri=uri, comment=comment)
     compatible_libraries.append(
         {"language": "python", "library": library, "function": function, "loading_codes": loading_codes}
     )
@@ -886,7 +940,7 @@ def get_compatible_libraries_for_lerobot(
                 {
                     "config_name": "default",
                     "arguments": {},
-                    "code": LEROBOT_CODE.format(dataset=dataset, comment=comment),
+                    "code": format_code(LEROBOT_CODE, dataset=dataset, comment=comment),
                 }
             ],
         }
@@ -913,7 +967,7 @@ def get_compatible_libraries_for_environment_tags(dataset: str, hf_token: Option
                 {
                     "config_name": "default",
                     "arguments": {},
-                    "code": ENVIRONMENT_LIBRARY_SNIPPETS[library][2].format(dataset=dataset),
+                    "code": format_code(ENVIRONMENT_LIBRARY_SNIPPETS[library][2], dataset=dataset),
                 }
             ],
         }
@@ -935,7 +989,7 @@ def get_compatible_libraries_for_harbor(
                 {
                     "config_name": "default",
                     "arguments": {},
-                    "code": ENVIRONMENT_LIBRARY_SNIPPETS["harbor"][2].format(dataset=dataset),
+                    "code": format_code(ENVIRONMENT_LIBRARY_SNIPPETS["harbor"][2], dataset=dataset),
                 }
             ],
         }
